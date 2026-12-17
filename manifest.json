@@ -1,9 +1,9 @@
 {
   "id": "bookmarks",
   "name": "Bookmarks",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Kothar",
   "description": "Bookmark any message to jump back to it later. Bookmarks are only for you: agents never see them.",
   "api": 1,
-  "uses": ["commands","events","memory","panels","readChats"]
+  "uses": ["chatFiles","commands","events","panels","readChats"]
 }
