@@ -4,7 +4,7 @@
 // instructions, no context, no tools. Built only on the public extension API.
 import type { ChatDetail, Extension, ExtensionContext, ExtensionHost, ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import { askedOf, autoLabelsOf, labelsOf, sharedOpenings, TITLE_MAX_CHARS } from './excerpt.ts'
-import { isDamaged, labelBookmark, messageEntries, migratePins, orderBookmarks, readBookmarks, toggleBookmark, writeBookmarks, type Bookmark } from './store.ts'
+import { isDamaged, labelBookmark, messageEntries, migratePins, orderBookmarks, readBookmarks, restoreBookmark, toggleBookmark, writeBookmarks, type Bookmark } from './store.ts'
 
 // Chats whose old pins were looked at this run, by host (one per Kothar), so it's done once per chat.
 const migrated = new WeakMap<ExtensionHost, Set<string>>()
@@ -38,6 +38,28 @@ export function bookmarksOf(host: ExtensionHost, chatId: string): Bookmark[] {
 
 const redraw = (host: ExtensionHost, chatId?: string) => {
   if (typeof host.refresh === 'function') host.refresh(chatId)
+}
+
+// Per chat, the bookmark last removed, with its name and place, so Undo in the tab can put it back. by host, as above;
+// kept only while Kothar runs.
+type Removed = { bookmark: Bookmark; index: number; at: number }
+const removals = new WeakMap<ExtensionHost, Map<string, Removed>>()
+const removedIn = (host: ExtensionHost) => {
+  let byChat = removals.get(host)
+  if (!byChat) removals.set(host, (byChat = new Map()))
+  return byChat
+}
+/** How long after a removal the tab still offers Undo when it draws. */
+export const UNDO_MS = 60_000
+
+/** Takes the bookmark at entry away, keeping it for Undo. */
+function removeBookmark(host: ExtensionHost, chatId: string, entry: number) {
+  const storage = storageOf(host, chatId)
+  const bookmarks = readBookmarks(storage) ?? []
+  const index = bookmarks.findIndex((b) => b.entry === entry)
+  if (index < 0) return
+  writeBookmarks(storage, bookmarks.filter((_, i) => i !== index))
+  removedIn(host).set(chatId, { bookmark: bookmarks[index]!, index, at: host.now().getTime() })
 }
 
 export const BOOKMARKS_PANEL_ID = 'list'
@@ -78,6 +100,14 @@ export function rowsOf(host: ExtensionHost, chatId: string) {
 // bookmark at its end takes it away; the grip at its start (or ⌥↑ ⌥↓) moves it; the pencil over its time on hover (or a
 // right-click, or F2) renames it.
 function render(chat: ChatDetail, context: ExtensionContext): ExtensionView {
+  const removed = removedIn(context.host).get(chat.id)
+  const list = listView(chat, context)
+  if (!removed || context.host.now().getTime() - removed.at > UNDO_MS) return list
+  const undo: ExtensionView = { type: 'button', label: 'Undo', variant: 'normal', action: { name: UNDO } }
+  return { type: 'stack', gap: 'normal', children: [{ type: 'notice', tone: 'info', text: 'Bookmark removed.', buttons: [undo] }, list] }
+}
+
+function listView(chat: ChatDetail, context: ExtensionContext): ExtensionView {
   const host = context.host
   const now = host.now()
   const rows = rowsOf(host, chat.id)
@@ -110,6 +140,7 @@ function nameBookmark(host: ExtensionHost, chatId: string, entry: number, text: 
 
 const REORDER = 'reorder'
 const RENAME = 'rename'
+const UNDO = 'undo'
 const entryOfKey = (key: unknown) => (typeof key === 'string' && /^e\d+$/.test(key) ? Number(key.slice(1)) : undefined)
 
 const extension: Extension = {
@@ -154,6 +185,15 @@ const extension: Extension = {
           redraw(host, chat.id)
           return
         }
+        if (action.name === UNDO) {
+          const removed = removedIn(host).get(chat.id)
+          if (!removed) return
+          removedIn(host).delete(chat.id)
+          const storage = storageOf(host, chat.id)
+          writeBookmarks(storage, restoreBookmark(readBookmarks(storage) ?? [], removed.bookmark, removed.index))
+          redraw(host, chat.id)
+          return
+        }
         const entry = Number(action.value)
         if (!Number.isInteger(entry)) return
         if (action.name === 'go') {
@@ -162,9 +202,7 @@ const extension: Extension = {
           return
         }
         if (action.name === 'remove') {
-          const storage = storageOf(host, chat.id)
-          const bookmarks = readBookmarks(storage) ?? []
-          if (bookmarks.some((b) => b.entry === entry)) writeBookmarks(storage, bookmarks.filter((b) => b.entry !== entry))
+          removeBookmark(host, chat.id, entry)
           redraw(host, chat.id)
         }
       },
@@ -181,7 +219,12 @@ const extension: Extension = {
       run(message, chat, context) {
         const host = context.host
         const storage = storageOf(host, chat.id)
-        writeBookmarks(storage, toggleBookmark(readBookmarks(storage) ?? [], message.entry, host.now().toISOString()))
+        const bookmarks = readBookmarks(storage) ?? []
+        if (bookmarks.some((b) => b.entry === message.entry)) removeBookmark(host, chat.id, message.entry)
+        else {
+          removedIn(host).delete(chat.id)
+          writeBookmarks(storage, toggleBookmark(bookmarks, message.entry, host.now().toISOString()))
+        }
         redraw(host, chat.id)
       },
       // A new bookmark can be named right away, in a small field beside it; the words it says without a name show
@@ -201,6 +244,8 @@ const extension: Extension = {
     const bookmarks = readBookmarks(storage)
     if (!bookmarks) return
     const gone = new Set(entries)
+    const removed = removedIn(context.host)
+    if (gone.has(removed.get(chat.id)?.bookmark.entry ?? -1)) removed.delete(chat.id)
     const kept = bookmarks.filter((b) => !gone.has(b.entry))
     if (kept.length !== bookmarks.length) writeBookmarks(storage, kept)
   },

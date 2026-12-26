@@ -4,7 +4,8 @@ The Bookmarks extension for [Kothar](https://github.com/billwang7599/kothar), a 
 
 Bookmark any message to jump back to it later. Bookmarks are only for you: agents never see them.
 
-If a chat's bookmarks file gets damaged, it's kept as `bookmarks-damaged.json` beside the new one, so nothing in it is lost.
+Took one away by mistake? Undo at the top of the tab brings it back, with the name you gave it. If a chat's bookmarks
+file gets damaged, it's kept as `bookmarks-damaged.json` beside the new one, so nothing in it is lost.
 
 ## Installing it
 
