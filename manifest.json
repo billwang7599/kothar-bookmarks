@@ -1,7 +1,7 @@
 {
   "id": "bookmarks",
   "name": "Bookmarks",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Kothar",
   "description": "Bookmark any message to jump back to it later. Bookmarks are only for you: agents never see them.",
   "api": 1,
