@@ -4,6 +4,8 @@ The Bookmarks extension for [Kothar](https://github.com/billwang7599/kothar), a 
 
 Bookmark any message to jump back to it later. Bookmarks are only for you: agents never see them.
 
+If a chat's bookmarks file gets damaged, it's kept as `bookmarks-damaged.json` beside the new one, so nothing in it is lost.
+
 ## Installing it
 
 In Kothar, open Settings → Extensions, turn on Community extensions, and install Bookmarks from the Marketplace.

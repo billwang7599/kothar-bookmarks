@@ -4,7 +4,7 @@
 // instructions, no context, no tools. Built only on the public extension API.
 import type { ChatDetail, Extension, ExtensionContext, ExtensionHost, ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import { askedOf, autoLabelsOf, labelsOf, sharedOpenings, TITLE_MAX_CHARS } from './excerpt.ts'
-import { labelBookmark, messageEntries, migratePins, orderBookmarks, readBookmarks, toggleBookmark, writeBookmarks, type Bookmark } from './store.ts'
+import { isDamaged, labelBookmark, messageEntries, migratePins, orderBookmarks, readBookmarks, toggleBookmark, writeBookmarks, type Bookmark } from './store.ts'
 
 // Chats whose old pins were looked at this run, by host (one per Kothar), so it's done once per chat.
 const migrated = new WeakMap<ExtensionHost, Set<string>>()
@@ -47,6 +47,8 @@ export const BOOKMARKS_SHORTCUT = 'Mod+Shift+B'
 export const LABEL_MAX_CHARS = TITLE_MAX_CHARS
 export const EMPTY_TITLE = 'No bookmarks yet'
 export const EMPTY_TEXT = 'Click the bookmark beside a message’s Copy to come back to it here.'
+export const DAMAGED_TITLE = 'This chat’s bookmarks couldn’t be read'
+export const DAMAGED_TEXT = 'The file is damaged. It’s kept as it is, and your next bookmark starts a new list.'
 // How many of the chat's latest log entries show which opening lines its messages share (a fixed greeting, say).
 const OPENINGS_FROM = 400
 
@@ -79,7 +81,10 @@ function render(chat: ChatDetail, context: ExtensionContext): ExtensionView {
   const host = context.host
   const now = host.now()
   const rows = rowsOf(host, chat.id)
-  if (!rows.length) return { type: 'empty', title: EMPTY_TITLE, text: EMPTY_TEXT }
+  if (!rows.length) {
+    const damaged = isDamaged(storageOf(host, chat.id))
+    return damaged ? { type: 'empty', title: DAMAGED_TITLE, text: DAMAGED_TEXT } : { type: 'empty', title: EMPTY_TITLE, text: EMPTY_TEXT }
+  }
   const items = rows.map(
     ({ bookmark, message, label, auto }): ExtensionListItem => ({
       key: `e${message.entry}`,
