@@ -4,7 +4,8 @@
 // reorders it. Files from before reordering were kept in chat order, so they read as they always showed. A bookmark's
 // own label is kept only when the user named it ({ entry, at, label }); otherwise its words are read from the log as
 // the list draws, so they never go stale and nothing of a message is copied out. Files from before labels read as
-// they always did, and older Kothars read the new ones (they skip the label). Nothing here is ever sent to an agent.
+// they always did, and older Kothars read the new ones (they skip the label). A file that can't be read is kept as
+// bookmarks-damaged.json before a new one is written. Nothing here is ever sent to an agent.
 //
 // Pins from before Bookmarks become bookmarks once per chat (migrate): Pinned's pinned.md ("- text (you pinned N)", N a
 // memory id) and the older Pins extension's pins.json (by log entry). Those files are left as they are.
@@ -39,33 +40,62 @@ export function labelBookmark(bookmarks: Bookmark[], entry: number, text: unknow
 
 const isEntry = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0
 
-/** The chat's bookmarks in the user's order, or undefined while it has no bookmarks.json. A broken file reads as none. */
-export function readBookmarks(storage: ExtensionStorage): Bookmark[] | undefined {
-  const text = storage.read(BOOKMARKS_FILE)
-  if (text === undefined) return undefined
+// The bookmarks a file's text holds, and whether that's all of it: a cut-off file, or an entry that isn't a bookmark,
+// isn't.
+function parseBookmarks(text: string): { bookmarks: Bookmark[]; whole: boolean } {
   try {
     const parsed: unknown = JSON.parse(text)
-    if (!Array.isArray(parsed)) return []
+    if (!Array.isArray(parsed)) return { bookmarks: [], whole: false }
     const seen = new Set<number>()
-    return parsed
-      .flatMap((item): Bookmark[] => {
-        const { entry, at, label } = (item ?? {}) as { entry?: unknown; at?: unknown; label?: unknown }
-        if (!isEntry(entry) || seen.has(entry)) return []
-        seen.add(entry)
-        const named = cleanLabel(label)
-        return [{ entry, at: typeof at === 'string' ? at : '', ...(named && { label: named }) }]
-      })
+    let whole = true
+    const bookmarks = parsed.flatMap((item): Bookmark[] => {
+      const { entry, at, label } = (item ?? {}) as { entry?: unknown; at?: unknown; label?: unknown }
+      if (!isEntry(entry)) whole = false
+      if (!isEntry(entry) || seen.has(entry)) return []
+      seen.add(entry)
+      const named = cleanLabel(label)
+      return [{ entry, at: typeof at === 'string' ? at : '', ...(named && { label: named }) }]
+    })
+    return { bookmarks, whole }
   } catch {
-    return []
+    return { bookmarks: [], whole: false }
   }
 }
 
-export const writeBookmarks = (storage: ExtensionStorage, bookmarks: Bookmark[]) =>
+/** The chat's bookmarks in the user's order, or undefined while it has no bookmarks.json. A broken file reads as none. */
+export function readBookmarks(storage: ExtensionStorage): Bookmark[] | undefined {
+  const text = storage.read(BOOKMARKS_FILE)
+  return text === undefined ? undefined : parseBookmarks(text).bookmarks
+}
+
+/** Whether bookmarks.json holds something that can't be read as bookmarks. */
+export function isDamaged(storage: ExtensionStorage): boolean {
+  const text = storage.read(BOOKMARKS_FILE)
+  return !!text?.trim() && !parseBookmarks(text).whole
+}
+
+/** The name a damaged bookmarks.json is kept under, the first of these that's free. */
+export const damagedFile = (n: number) => `bookmarks-damaged${n > 1 ? `-${n}` : ''}.json`
+
+/** Saves the chat's bookmarks. A bookmarks.json that couldn't be read whole is kept under another name first. */
+export function writeBookmarks(storage: ExtensionStorage, bookmarks: Bookmark[]) {
+  if (isDamaged(storage)) {
+    let n = 1
+    while (storage.read(damagedFile(n)) !== undefined) n++
+    storage.write(damagedFile(n), storage.read(BOOKMARKS_FILE)!)
+  }
   storage.write(BOOKMARKS_FILE, JSON.stringify(bookmarks, null, 2) + '\n')
+}
 
 /** Bookmarks the message at entry, at the end of the list, or takes its bookmark away. */
 export function toggleBookmark(bookmarks: Bookmark[], entry: number, at: string): Bookmark[] {
   return bookmarks.some((b) => b.entry === entry) ? bookmarks.filter((b) => b.entry !== entry) : [...bookmarks, { entry, at }]
+}
+
+/** Puts a removed bookmark back where it was, its name with it. One bookmarked again since only gets its name back. */
+export function restoreBookmark(bookmarks: Bookmark[], removed: Bookmark, index: number): Bookmark[] {
+  if (bookmarks.some((b) => b.entry === removed.entry)) return bookmarks.map((b) => (b.entry === removed.entry ? { ...removed, ...b } : b))
+  return [...bookmarks.slice(0, index), removed, ...bookmarks.slice(index)]
 }
 
 /** Moves the bookmark at entry to place `to` (from 0, clamped to the list); one that isn't there leaves it as it is. */

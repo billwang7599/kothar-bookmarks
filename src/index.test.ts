@@ -8,8 +8,8 @@ import { startCore } from '@kothar/core/main'
 import type { Adapter, CoreMessage, EngineEvent, SessionOptions } from '@kothar/core/shared'
 import type { Extension } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import bookmarks, { BOOKMARKS_SHORTCUT, EMPTY_TEXT, EMPTY_TITLE, LABEL_MAX_CHARS } from './index.ts'
-import { BOOKMARKS_FILE, LEGACY_PINS_FILE, legacyPinEntries, moveBookmark, orderBookmarks, pinnedIds, PINNED_FILE, readBookmarks, toggleBookmark } from './store.ts'
+import bookmarks, { BOOKMARKS_SHORTCUT, DAMAGED_TITLE, EMPTY_TEXT, EMPTY_TITLE, LABEL_MAX_CHARS } from './index.ts'
+import { BOOKMARKS_FILE, damagedFile, LEGACY_PINS_FILE, legacyPinEntries, moveBookmark, orderBookmarks, pinnedIds, PINNED_FILE, readBookmarks, toggleBookmark } from './store.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -317,7 +317,8 @@ describe('the list in the right sidebar', () => {
 
     await act(t, chatId, { name: 'remove', value: mine })
     expect(t.saved(chatId)!.map((b) => b.entry)).toEqual([reply])
-    expect((await view(t, chatId)).items!.map((i) => i.key)).toEqual([`e${reply}`])
+    const [, list] = (await view(t, chatId) as unknown as { children: { items: { key: string }[] }[] }).children
+    expect(list!.items.map((i) => i.key)).toEqual([`e${reply}`])
   })
 
   it('saves the order the list sends, keeps it after a reload, and puts a new bookmark at the end', async () => {
@@ -415,3 +416,74 @@ describe('naming a bookmark', () => {
   })
 })
 
+describe('taking a bookmark away', () => {
+  type View = { type: string; title?: string; text?: string; items?: { key: string; label: string }[]; children?: View[]; buttons?: { label: string; action: { name: string } }[] }
+  const view = async (t: Awaited<ReturnType<typeof start>>, chatId: string) => {
+    t.handle({ type: 'extension.panel.get', chatId, extension: 'bookmarks', panel: 'list' } as never)
+    await tick()
+    const shown = [...t.messages].reverse().find((m) => m.type === 'extension.panel' && m.chatId === chatId && (m as { extension?: string }).extension === 'bookmarks')
+    return (shown as unknown as { view: View }).view
+  }
+  const act = async (t: Awaited<ReturnType<typeof start>>, chatId: string, action: object) => {
+    t.handle({ type: 'extension.panel.action', chatId, extension: 'bookmarks', panel: 'list', action } as never)
+    await tick()
+  }
+  // Two bookmarks as Bookmarks 1.0.1 saved them (made with its released build), the first with a name of the user's.
+  const released = async (t: Awaited<ReturnType<typeof start>>) => {
+    const chatId = t.space()
+    t.send(chatId, 'How do I deploy?').end('Run the deploy script.')
+    const entries = [t.entryOf(chatId, 'user.message', 'How do I deploy?'), t.entryOf(chatId, 'text.completed', 'Run the deploy script.')]
+    const text = JSON.stringify([{ entry: entries[0], at: '2026-12-23T00:00:00.000Z', label: 'Deploy steps' }, { entry: entries[1], at: '2026-12-23T00:00:01.000Z' }], null, 2) + '\n'
+    writeFileSync(join(t.dir(chatId), BOOKMARKS_FILE), text)
+    return { chatId, entries, text }
+  }
+
+  it.each(['the list', 'the message'])('offers Undo in the tab, which brings back its name and its place (removed from %s)', async (from) => {
+    const t = await start()
+    const { chatId, entries, text } = await released(t)
+    expect((await view(t, chatId)).items!.map((i) => i.label)).toEqual(['Deploy steps', 'How do I deploy?'])
+    if (from === 'the list') await act(t, chatId, { name: 'remove', value: entries[0] })
+    else await t.toggle(chatId, entries[0]!)
+    expect(t.saved(chatId)!.map((b) => b.entry)).toEqual([entries[1]])
+    const [notice, list] = (await view(t, chatId)).children!
+    expect(notice).toMatchObject({ type: 'notice', text: 'Bookmark removed.', buttons: [{ label: 'Undo' }] })
+    expect(list!.items!.map((i) => i.key)).toEqual([`e${entries[1]}`])
+    await act(t, chatId, notice!.buttons![0]!.action)
+    expect(t.file(chatId, BOOKMARKS_FILE)).toBe(text)
+    expect((await view(t, chatId)).type).toBe('list')
+  })
+
+  it('offers it for the last one too, and not once its message is deleted or another is bookmarked', async () => {
+    const t = await start()
+    const { chatId, entries } = await released(t)
+    await act(t, chatId, { name: 'remove', value: entries[0] })
+    await act(t, chatId, { name: 'remove', value: entries[1] })
+    expect((await view(t, chatId)).children!.map((v) => v.type)).toEqual(['notice', 'empty'])
+    await t.toggle(chatId, entries[0]!)
+    expect((await view(t, chatId)).type).toBe('list')
+    await act(t, chatId, { name: 'remove', value: entries[0] })
+    t.handle({ type: 'chat.deleteMessage', chatId, entry: entries[0]! } as never)
+    await tick()
+    expect((await view(t, chatId)).type).toBe('empty')
+  })
+
+  it('keeps a damaged bookmarks file under another name before writing a new one', async () => {
+    const t = await start()
+    const { chatId, entries, text } = await released(t)
+    const cut = text.slice(0, -30)
+    writeFileSync(join(t.dir(chatId), BOOKMARKS_FILE), cut)
+    expect(await view(t, chatId)).toMatchObject({ type: 'empty', title: DAMAGED_TITLE })
+    // Looking changes nothing.
+    expect(t.file(chatId, BOOKMARKS_FILE)).toBe(cut)
+    await t.toggle(chatId, entries[1]!)
+    expect(t.saved(chatId)!.map((b) => b.entry)).toEqual([entries[1]])
+    expect(t.file(chatId, damagedFile(1))).toBe(cut)
+    // A second one doesn't replace the first; an odd entry among good ones counts as damaged, and the good ones stay.
+    const odd = JSON.stringify([{ entry: entries[0], at: 'x', label: 'Mine' }, { nope: 1 }])
+    writeFileSync(join(t.dir(chatId), BOOKMARKS_FILE), odd)
+    await t.toggle(chatId, entries[1]!)
+    expect(t.saved(chatId)!.map((b) => b.entry)).toEqual(entries)
+    expect(t.file(chatId, damagedFile(1))).toBe(cut)
+    expect(t.file(chatId, damagedFile(2))).toBe(odd)
+  })
+})
