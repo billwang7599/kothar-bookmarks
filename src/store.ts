@@ -92,12 +92,6 @@ export function toggleBookmark(bookmarks: Bookmark[], entry: number, at: string)
   return bookmarks.some((b) => b.entry === entry) ? bookmarks.filter((b) => b.entry !== entry) : [...bookmarks, { entry, at }]
 }
 
-/** Puts a removed bookmark back where it was, its name with it. One bookmarked again since only gets its name back. */
-export function restoreBookmark(bookmarks: Bookmark[], removed: Bookmark, index: number): Bookmark[] {
-  if (bookmarks.some((b) => b.entry === removed.entry)) return bookmarks.map((b) => (b.entry === removed.entry ? { ...removed, ...b } : b))
-  return [...bookmarks.slice(0, index), removed, ...bookmarks.slice(index)]
-}
-
 /** Moves the bookmark at entry to place `to` (from 0, clamped to the list); one that isn't there leaves it as it is. */
 export function moveBookmark(bookmarks: Bookmark[], entry: number, to: number): Bookmark[] {
   const from = bookmarks.findIndex((b) => b.entry === entry)

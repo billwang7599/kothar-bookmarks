@@ -2,13 +2,13 @@
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { until as waitUntil } from '@kothar/core/test-wait'
 import { startCore } from '@kothar/core/main'
 import type { Adapter, CoreMessage, EngineEvent, SessionOptions } from '@kothar/core/shared'
 import type { Extension } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import bookmarks, { BOOKMARKS_SHORTCUT, DAMAGED_TITLE, EMPTY_TEXT, EMPTY_TITLE, LABEL_MAX_CHARS } from './index.ts'
+import bookmarks, { BOOKMARKS_SHORTCUT, DAMAGED_TITLE, EMPTY_TEXT, EMPTY_TITLE, LABEL_MAX_CHARS, UNDO_MS } from './index.ts'
 import { BOOKMARKS_FILE, damagedFile, LEGACY_PINS_FILE, legacyPinEntries, moveBookmark, orderBookmarks, pinnedIds, PINNED_FILE, readBookmarks, toggleBookmark } from './store.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
@@ -263,7 +263,7 @@ describe('the bookmarks file', () => {
 })
 
 describe('the list in the right sidebar', () => {
-  type Item = { key: string; label: string; detail?: string; oneLine?: boolean; action: { name: string; value: number }; button: { label: string; icon: string; pressed: boolean } }
+  type Item = { key: string; label: string; detail?: string; oneLine?: boolean; action: { name: string; value: number }; button: { label: string; icon: string; pressed: boolean }; rename?: object }
   const view = async (t: Awaited<ReturnType<typeof start>>, chatId: string) => {
     t.handle({ type: 'extension.panel.get', chatId, extension: 'bookmarks', panel: 'list' } as never)
     await tick()
@@ -317,8 +317,12 @@ describe('the list in the right sidebar', () => {
 
     await act(t, chatId, { name: 'remove', value: mine })
     expect(t.saved(chatId)!.map((b) => b.entry)).toEqual([reply])
-    const [, list] = (await view(t, chatId) as unknown as { children: { items: { key: string }[] }[] }).children
-    expect(list!.items.map((i) => i.key)).toEqual([`e${reply}`])
+    // Its row stays where it was, saying so, with Undo where its bookmark was.
+    const after = (await view(t, chatId)).items!
+    expect(after.map((i) => i.key)).toEqual([`e${mine}`, `e${reply}`])
+    expect(after[0]).toMatchObject({ label: items![0]!.label, detail: 'Removed', oneLine: true, button: { label: 'Undo' } })
+    expect(after[0]!.rename).toBeUndefined()
+    expect(after[1]).toEqual(items![1])
   })
 
   it('saves the order the list sends, keeps it after a reload, and puts a new bookmark at the end', async () => {
@@ -417,7 +421,8 @@ describe('naming a bookmark', () => {
 })
 
 describe('taking a bookmark away', () => {
-  type View = { type: string; title?: string; text?: string; items?: { key: string; label: string }[]; children?: View[]; buttons?: { label: string; action: { name: string } }[] }
+  type Row = { key: string; label: string; detail?: string; button?: { label: string; action: { name: string } } }
+  type View = { type: string; title?: string; text?: string; items?: Row[] }
   const view = async (t: Awaited<ReturnType<typeof start>>, chatId: string) => {
     t.handle({ type: 'extension.panel.get', chatId, extension: 'bookmarks', panel: 'list' } as never)
     await tick()
@@ -445,24 +450,67 @@ describe('taking a bookmark away', () => {
     if (from === 'the list') await act(t, chatId, { name: 'remove', value: entries[0] })
     else await t.toggle(chatId, entries[0]!)
     expect(t.saved(chatId)!.map((b) => b.entry)).toEqual([entries[1]])
-    const [notice, list] = (await view(t, chatId)).children!
-    expect(notice).toMatchObject({ type: 'notice', text: 'Bookmark removed.', buttons: [{ label: 'Undo' }] })
-    expect(list!.items!.map((i) => i.key)).toEqual([`e${entries[1]}`])
-    await act(t, chatId, notice!.buttons![0]!.action)
+    const [row, other] = (await view(t, chatId)).items!
+    expect(row).toMatchObject({ key: `e${entries[0]}`, label: 'Deploy steps', detail: 'Removed', button: { label: 'Undo' } })
+    expect(other).toMatchObject({ key: `e${entries[1]}`, button: { label: 'Remove bookmark' } })
+    if (from === 'the list') await act(t, chatId, row!.button!.action)
+    // Its bookmark beside the message puts it back too.
+    else await t.toggle(chatId, entries[0]!)
     expect(t.file(chatId, BOOKMARKS_FILE)).toBe(text)
-    expect((await view(t, chatId)).type).toBe('list')
+    expect((await view(t, chatId)).items!.map((i) => i.button!.label)).toEqual(['Remove bookmark', 'Remove bookmark'])
   })
 
-  it('offers it for the last one too, and not once its message is deleted or another is bookmarked', async () => {
+  it('keeps every row in place as several go and come back, in any order', async () => {
+    const t = await start()
+    const chatId = t.space()
+    for (const text of ['first', 'second', 'third', 'fourth']) t.send(chatId, text).end(`${text} reply`)
+    const [a, b, c, d] = ['first', 'second', 'third', 'fourth'].map((text) => t.entryOf(chatId, 'user.message', text)) as [number, number, number, number]
+    for (const entry of [a, b, c]) await t.toggle(chatId, entry)
+    const shown = async () => (await view(t, chatId)).items!.map((i) => `${i.key.slice(1)}${i.detail === 'Removed' ? ' removed' : ''}`)
+    const go = async (...entries: number[]) => {
+      for (const value of entries) await act(t, chatId, { name: 'remove', value })
+    }
+    await go(b, a)
+    expect(await shown()).toEqual([`${a} removed`, `${b} removed`, `${c}`])
+    // A new bookmark joins the end, and nothing above it moves.
+    await t.toggle(chatId, d)
+    await go(c)
+    expect(await shown()).toEqual([`${a} removed`, `${b} removed`, `${c} removed`, `${d}`])
+    await act(t, chatId, { name: 'undo', value: b })
+    expect(await shown()).toEqual([`${a} removed`, `${b}`, `${c} removed`, `${d}`])
+    // Removed rows are dragged like any other, and come back where they were put.
+    await act(t, chatId, { name: 'reorder', value: [d, c, b, a].map((entry) => `e${entry}`) })
+    await act(t, chatId, { name: 'undo', value: c })
+    await act(t, chatId, { name: 'undo', value: a })
+    expect(t.saved(chatId)!.map((x) => x.entry)).toEqual([d, c, b, a])
+    // A second Undo of the same one changes nothing.
+    await act(t, chatId, { name: 'undo', value: a })
+    expect(await shown()).toEqual([d, c, b, a].map(String))
+  })
+
+  it('lets removed rows go a minute after the last removal, when the tab next draws', async () => {
+    const t = await start()
+    const { chatId, entries } = await released(t)
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
+    cleanups.push(() => void vi.useRealTimers())
+    await act(t, chatId, { name: 'remove', value: entries[0] })
+    vi.setSystemTime(Date.now() + UNDO_MS - 1000)
+    expect((await view(t, chatId)).items).toHaveLength(2)
+    vi.setSystemTime(Date.now() + 2000)
+    expect((await view(t, chatId)).items!.map((i) => i.key)).toEqual([`e${entries[1]}`])
+  })
+
+  it('shows the last one removed too, and not once its message is deleted', async () => {
     const t = await start()
     const { chatId, entries } = await released(t)
     await act(t, chatId, { name: 'remove', value: entries[0] })
     await act(t, chatId, { name: 'remove', value: entries[1] })
-    expect((await view(t, chatId)).children!.map((v) => v.type)).toEqual(['notice', 'empty'])
-    await t.toggle(chatId, entries[0]!)
-    expect((await view(t, chatId)).type).toBe('list')
-    await act(t, chatId, { name: 'remove', value: entries[0] })
+    expect(t.saved(chatId)).toEqual([])
+    expect((await view(t, chatId)).items!.map((i) => i.button!.label)).toEqual(['Undo', 'Undo'])
     t.handle({ type: 'chat.deleteMessage', chatId, entry: entries[0]! } as never)
+    await tick()
+    expect((await view(t, chatId)).items!.map((i) => i.key)).toEqual([`e${entries[1]}`])
+    t.handle({ type: 'chat.deleteMessage', chatId, entry: entries[1]! } as never)
     await tick()
     expect((await view(t, chatId)).type).toBe('empty')
   })
